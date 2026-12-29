@@ -197,13 +197,16 @@ export async function readPdf(
 ): Promise<ReadPdf> {
   const lostMasks = new LostMasks(file);
   const loading = await loadPdf(file, lostMasks.missingDecoders);
-  const pdf = await loading.promise;
   const texts: string[] = [];
   const scans: number[] = [];
   const stampedScans: number[] = [];
   const images: ContentPart[] = [];
-  let unread = Math.max(0, pdf.numPages - MAX_PAGES);
+  let unread: number;
   try {
+    // Inside the `try`, since pdf.js asks a PDF left open, such as one with a password, for the decoders of later PDFs,
+    // whose `missingDecoders` would stay empty.
+    const pdf = await loading.promise;
+    unread = Math.max(0, pdf.numPages - MAX_PAGES);
     for (let number = 1; number <= Math.min(pdf.numPages, MAX_PAGES); number += 1) {
       const page = await pdf.getPage(number);
       const text = await pageText(page);

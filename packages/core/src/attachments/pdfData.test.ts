@@ -113,6 +113,16 @@ test('a page keeps its image when only a small part of it could not be decoded',
   hasDecoders = true;
 });
 
+// Stands before the first test that decodes a fax, since pdf.js keeps a decoder it once loaded.
+test('a fax mask still counts as unread without the decoder after a PDF that did not open', async () => {
+  const broken = new File(['%PDF-1.7\nnot a PDF'], 'broken.pdf');
+  hasDecoders = false;
+  await assert.rejects(sent(broken), { name: 'InvalidPDFException' });
+  const mask = faxed('600 0 0 800 0 0 cm /Image Do', '/ImageMask true');
+  assert.deepEqual(await sent(mask), { text: '', images: 0, unread: 1 });
+  hasDecoders = true;
+});
+
 test('a scan whose text is a fax mask counts as unread without the decoder, alone or over an image', async () => {
   const mask = (content: string) => faxed(content, '/ImageMask true');
   const paper = '600 0 0 800 0 0 cm BI /W 1 /H 1 /CS /G /BPC 8 ID ~ EI /Image Do';
