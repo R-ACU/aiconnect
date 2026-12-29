@@ -26,20 +26,68 @@ type PdfPage = Awaited<ReturnType<PdfDocument['getPage']>>;
 
 // Gives pdf.js the decoders of fax, JBIG2 and JPEG 2000 images and the character maps of fonts a PDF does not hold.
 // Without them it draws such a scan, or such a Chinese or Japanese page, as a white page. A font it finds no file for
-// is drawn with one of the system's.
-class PdfData {
+// is drawn with one of the system's. A decoder that cannot run, as where a Content-Security-Policy refuses
+// WebAssembly, is noted in `missingDecoders`.
+const pdfData = (missingDecoders: Set<string>) => class {
   async fetch({ kind, filename }: { kind: string; filename: string }): Promise<Uint8Array> {
-    const data = (await loadPdfData(kind))[filename];
-    if (!data) {
-      throw new Error(`No ${filename} for pdf.js.`);
+    try {
+      const data = (await loadPdfData(kind))[filename];
+      if (!data) {
+        throw new Error(`No ${filename} for pdf.js.`);
+      }
+      const bytes = Uint8Array.from(atob(data), (character) => character.charCodeAt(0));
+      if (kind === 'wasmUrl') {
+        await WebAssembly.compile(bytes);
+      }
+      return bytes;
+    } catch (error) {
+      if (kind === 'wasmUrl') {
+        missingDecoders.add(filename);
+      }
+      throw error;
     }
-    return Uint8Array.from(atob(data), (character) => character.charCodeAt(0));
   }
+};
+
+async function loadPdf(file: Blob, missingDecoders: Set<string>, stopAtErrors = false): Promise<PdfLoading> {
+  const [pdfjs, bytes] = await Promise.all([loadPdfJs(), file.arrayBuffer()]);
+  return pdfjs.getDocument({ data: new Uint8Array(bytes), BinaryDataFactory: pdfData(missingDecoders), stopAtErrors });
 }
 
-async function loadPdf(bytes: ArrayBuffer): Promise<PdfLoading> {
-  const pdfjs = await loadPdfJs();
-  return pdfjs.getDocument({ data: new Uint8Array(bytes), BinaryDataFactory: PdfData });
+// Finds the pages with an image mask pdf.js could not decode, such as the text of a colour scan. pdf.js leaves no
+// trace of such a mask, so once a decoder is missing, the PDF is opened again in the mode that ends a page at its first
+// error.
+class LostMasks {
+  readonly missingDecoders = new Set<string>();
+  readonly #file: Blob;
+  #strict?: Promise<PdfLoading>;
+
+  constructor(file: Blob) {
+    this.#file = file;
+  }
+
+  // Asked once pdf.js read the page, which is when it asks for a decoder.
+  async has(page: PdfPage): Promise<boolean> {
+    if (!this.missingDecoders.size) {
+      return false;
+    }
+    this.#strict ??= loadPdf(this.#file, new Set(), true);
+    const { promise } = await this.#strict;
+    try {
+      const strictPage = await (await promise).getPage(page.pageNumber);
+      const [all, untilError] = await Promise.all([page.getOperatorList(), strictPage.getOperatorList()]);
+      const isLost = untilError.fnArray.length < all.fnArray.length;
+      strictPage.cleanup();
+      return isLost;
+    } catch {
+      // A damaged PDF may not open in this mode. Its page counts as lost, since nothing tells whether it is whole.
+      return true;
+    }
+  }
+
+  async destroy(): Promise<void> {
+    await (await this.#strict)?.destroy();
+  }
 }
 
 async function pageText(page: PdfPage): Promise<string> {
@@ -116,14 +164,16 @@ async function isLostScan(page: PdfPage): Promise<boolean> {
 // The images of the pages `numbers`, within `scansLength` characters together. Each page still to draw keeps an equal
 // share of what is left, so the last ones are not left out. A scan pdf.js could not decode counts as unread, since a
 // white page would tell the model that the page is empty.
-async function scanImages(pdf: PdfDocument, numbers: number[], scansLength: number): Promise<ReadPdf> {
+async function scanImages(
+  pdf: PdfDocument, lostMasks: LostMasks, numbers: number[], scansLength: number,
+): Promise<ReadPdf> {
   const parts: ImagePart[] = [];
   let unread = 0;
   let left = scansLength;
   for (const [index, number] of numbers.entries()) {
     const page = await pdf.getPage(number);
     const image = await pageImage(page, left / (numbers.length - index));
-    if (await isLostScan(page)) {
+    if ((await isLostScan(page)) || (await lostMasks.has(page))) {
       unread += 1;
     } else {
       left -= image.url.length;
@@ -145,7 +195,8 @@ export interface ReadPdf {
 export async function readPdf(
   file: Blob, name: string, readsImages: boolean, scansLength: number,
 ): Promise<ReadPdf> {
-  const loading = await loadPdf(await file.arrayBuffer());
+  const lostMasks = new LostMasks(file);
+  const loading = await loadPdf(file, lostMasks.missingDecoders);
   const pdf = await loading.promise;
   const texts: string[] = [];
   const scans: number[] = [];
@@ -162,18 +213,18 @@ export async function readPdf(
       }
       if (!hasText) {
         scans.push(number);
-      } else if (text.length < STAMP_TEXT_LENGTH && (await isMostlyImage(page))) {
+      } else if (text.length < STAMP_TEXT_LENGTH && ((await isMostlyImage(page)) || (await lostMasks.has(page)))) {
         stampedScans.push(number);
       }
       page.cleanup();
     }
     // A page without text reaches the model by its image alone, so it takes its place before a page whose text goes.
     const drawn = readsImages ? [...scans, ...stampedScans].slice(0, MAX_SCANNED_PAGES).sort((a, b) => a - b) : [];
-    const sent = await scanImages(pdf, drawn, scansLength);
+    const sent = await scanImages(pdf, lostMasks, drawn, scansLength);
     images.push(...sent.parts);
     unread += sent.unread + scans.length + stampedScans.length - drawn.length;
   } finally {
-    await loading.destroy();
+    await Promise.all([loading.destroy(), lostMasks.destroy()]);
   }
   const text: ContentPart[] = texts.length
     ? [{ type: 'file', name, url: `data:text/plain;base64,${encodeBase64Text(texts.join('\n\n'))}` }]

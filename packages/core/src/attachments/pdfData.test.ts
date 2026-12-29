@@ -93,8 +93,8 @@ async function sent(file: File) {
 }
 
 // A white square of 32 pixels with a black one of 16 in its middle, as a fax (CCITT group 4) holds it.
-const faxed = (content: string) => pdf(content, stream(
-  '/Type /XObject /Subtype /Image /Width 32 /Height 32 /ColorSpace /DeviceGray /BitsPerComponent 1 '
+const faxed = (content: string, kind = '/ColorSpace /DeviceGray') => pdf(content, stream(
+  `/Type /XObject /Subtype /Image /Width 32 /Height 32 ${kind} /BitsPerComponent 1 `
     + '/Filter [/ASCIIHexDecode /CCITTFaxDecode] /DecodeParms [null << /K -1 /Columns 32 /Rows 32 /BlackIs1 true >>]',
   '26a0d5fffc8b57ffffffffffffffe3fffc004004>',
 ));
@@ -111,6 +111,16 @@ test('a page keeps its image when only a small part of it could not be decoded',
   const scan = 'q 600 0 0 800 0 0 cm BI /W 1 /H 1 /CS /G /BPC 8 ID ~ EI Q';
   assert.deepEqual(await sent(faxed(`${scan} 100 0 0 50 20 700 cm /Image Do`)), { text: '', images: 1, unread: 0 });
   hasDecoders = true;
+});
+
+test('a scan whose text is a fax mask counts as unread without the decoder, alone or over an image', async () => {
+  const mask = (content: string) => faxed(content, '/ImageMask true');
+  const paper = '600 0 0 800 0 0 cm BI /W 1 /H 1 /CS /G /BPC 8 ID ~ EI /Image Do';
+  hasDecoders = false;
+  assert.deepEqual(await sent(mask('600 0 0 800 0 0 cm /Image Do')), { text: '', images: 0, unread: 1 });
+  assert.deepEqual(await sent(mask(paper)), { text: '', images: 0, unread: 1 });
+  hasDecoders = true;
+  assert.deepEqual(await sent(mask(paper)), { text: '', images: 1, unread: 0 });
 });
 
 test('a scan a fax machine or an office scanner wrote is decoded', async () => {
