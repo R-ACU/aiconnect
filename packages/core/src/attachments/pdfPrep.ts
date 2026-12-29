@@ -49,45 +49,9 @@ const pdfData = (missingDecoders: Set<string>) => class {
   }
 };
 
-async function loadPdf(file: Blob, missingDecoders: Set<string>, stopAtErrors = false): Promise<PdfLoading> {
+async function loadPdf(file: Blob, missingDecoders: Set<string>): Promise<PdfLoading> {
   const [pdfjs, bytes] = await Promise.all([loadPdfJs(), file.arrayBuffer()]);
-  return pdfjs.getDocument({ data: new Uint8Array(bytes), BinaryDataFactory: pdfData(missingDecoders), stopAtErrors });
-}
-
-// Finds the pages with an image mask pdf.js could not decode, such as the text of a colour scan. pdf.js leaves no
-// trace of such a mask, so once a decoder is missing, the PDF is opened again in the mode that ends a page at its first
-// error.
-class LostMasks {
-  readonly missingDecoders = new Set<string>();
-  readonly #file: Blob;
-  #strict?: Promise<PdfLoading>;
-
-  constructor(file: Blob) {
-    this.#file = file;
-  }
-
-  // Asked once pdf.js read the page, which is when it asks for a decoder.
-  async has(page: PdfPage): Promise<boolean> {
-    if (!this.missingDecoders.size) {
-      return false;
-    }
-    this.#strict ??= loadPdf(this.#file, new Set(), true);
-    const { promise } = await this.#strict;
-    try {
-      const strictPage = await (await promise).getPage(page.pageNumber);
-      const [all, untilError] = await Promise.all([page.getOperatorList(), strictPage.getOperatorList()]);
-      const isLost = untilError.fnArray.length < all.fnArray.length;
-      strictPage.cleanup();
-      return isLost;
-    } catch {
-      // A damaged PDF may not open in this mode. Its page counts as lost, since nothing tells whether it is whole.
-      return true;
-    }
-  }
-
-  async destroy(): Promise<void> {
-    await (await this.#strict)?.destroy();
-  }
+  return pdfjs.getDocument({ data: new Uint8Array(bytes), BinaryDataFactory: pdfData(missingDecoders) });
 }
 
 async function pageText(page: PdfPage): Promise<string> {
@@ -98,9 +62,9 @@ async function pageText(page: PdfPage): Promise<string> {
     .trim();
 }
 
-// Whether the images of the page, or those of them `counts` takes, cover half of it or more. An image fills the unit
-// square of the space it is painted in, so the area it covers is the product of the scales of the transforms around it.
-async function isMostlyImage(page: PdfPage, counts: (id: unknown) => unknown = () => true): Promise<boolean> {
+// Whether images cover half of the page or more. An image fills the unit square of the space it is painted in, so the
+// area it covers is the product of the scales of the transforms around it.
+async function isMostlyImage(page: PdfPage): Promise<boolean> {
   const { OPS } = await loadPdfJs();
   const { fnArray, argsArray } = await page.getOperatorList();
   const areaScale = ([a, b, c, d]: number[]) => Math.abs(a * d - b * c);
@@ -118,7 +82,7 @@ async function isMostlyImage(page: PdfPage, counts: (id: unknown) => unknown = (
       scale = saved.pop() ?? 1;
     } else if (operation === OPS.transform) {
       scale *= areaScale(args);
-    } else if (IMAGE_OPERATIONS.some((name) => operation === OPS[name]) && (await counts(args[0]))) {
+    } else if (IMAGE_OPERATIONS.some((name) => operation === OPS[name])) {
       covered += scale;
     }
   }
@@ -151,37 +115,19 @@ async function pageImage(page: PdfPage, room: number): Promise<ImagePart> {
   return drawnPage(page, Math.max(fittingScale, Math.min(1, fullScale)));
 }
 
-// Whether pdf.js could not decode the scan of the page it drew, such as a fax on a site whose Content-Security-Policy
-// refuses WebAssembly. It keeps null in the place of such an image, in `commonObjs` when several pages paint it.
-async function isLostScan(page: PdfPage): Promise<boolean> {
-  const objects = [...page.objs, ...page.commonObjs] as [string, unknown][];
-  return objects.some(([, data]) => data === null) && isMostlyImage(page, async (id) => {
-    const holder = String(id).startsWith('g_') ? page.commonObjs : page.objs;
-    return typeof id === 'string' && (await new Promise((resolve) => holder.get(id, resolve))) === null;
-  });
-}
-
 // The images of the pages `numbers`, within `scansLength` characters together. Each page still to draw keeps an equal
-// share of what is left, so the last ones are not left out. A scan pdf.js could not decode counts as unread, since a
-// white page would tell the model that the page is empty.
-async function scanImages(
-  pdf: PdfDocument, lostMasks: LostMasks, numbers: number[], scansLength: number,
-): Promise<ReadPdf> {
-  const parts: ImagePart[] = [];
-  let unread = 0;
+// share of what is left, so the last ones are not left out.
+async function scanImages(pdf: PdfDocument, numbers: number[], scansLength: number): Promise<ImagePart[]> {
+  const images: ImagePart[] = [];
   let left = scansLength;
   for (const [index, number] of numbers.entries()) {
     const page = await pdf.getPage(number);
     const image = await pageImage(page, left / (numbers.length - index));
-    if ((await isLostScan(page)) || (await lostMasks.has(page))) {
-      unread += 1;
-    } else {
-      left -= image.url.length;
-      parts.push(image);
-    }
+    left -= image.url.length;
+    images.push(image);
     page.cleanup();
   }
-  return { parts, unread };
+  return images;
 }
 
 export interface ReadPdf {
@@ -195,8 +141,8 @@ export interface ReadPdf {
 export async function readPdf(
   file: Blob, name: string, readsImages: boolean, scansLength: number,
 ): Promise<ReadPdf> {
-  const lostMasks = new LostMasks(file);
-  const loading = await loadPdf(file, lostMasks.missingDecoders);
+  const missingDecoders = new Set<string>();
+  const loading = await loadPdf(file, missingDecoders);
   const texts: string[] = [];
   const scans: number[] = [];
   const stampedScans: number[] = [];
@@ -216,18 +162,22 @@ export async function readPdf(
       }
       if (!hasText) {
         scans.push(number);
-      } else if (text.length < STAMP_TEXT_LENGTH && ((await isMostlyImage(page)) || (await lostMasks.has(page)))) {
+      } else if (text.length < STAMP_TEXT_LENGTH && (await isMostlyImage(page))) {
         stampedScans.push(number);
       }
       page.cleanup();
     }
     // A page without text reaches the model by its image alone, so it takes its place before a page whose text goes.
     const drawn = readsImages ? [...scans, ...stampedScans].slice(0, MAX_SCANNED_PAGES).sort((a, b) => a - b) : [];
-    const sent = await scanImages(pdf, lostMasks, drawn, scansLength);
-    images.push(...sent.parts);
-    unread += sent.unread + scans.length + stampedScans.length - drawn.length;
+    const sent = await scanImages(pdf, drawn, scansLength);
+    // pdf.js draws an image it has no decoder for as white, or leaves it out with no trace when it is a mask, such as
+    // the text of a colour scan. Once it missed a decoder in this PDF, as where a Content-Security-Policy refuses
+    // WebAssembly, any scan of it may have gone white, so none is sent and each counts as unread.
+    const isDecoded = missingDecoders.size === 0;
+    images.push(...(isDecoded ? sent : []));
+    unread += scans.length + stampedScans.length - (isDecoded ? drawn.length : 0);
   } finally {
-    await Promise.all([loading.destroy(), lostMasks.destroy()]);
+    await loading.destroy();
   }
   const text: ContentPart[] = texts.length
     ? [{ type: 'file', name, url: `data:text/plain;base64,${encodeBase64Text(texts.join('\n\n'))}` }]

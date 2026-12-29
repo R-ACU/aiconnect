@@ -845,7 +845,7 @@ script-src 'self' https://cdn.jsdelivr.net
 
 The files the Web Components script loads later from beside itself, such as its copy of pdf.js for an attached PDF, come from the same origin. A site that hosts these files with its own needs no script origin beyond `'self'`.
 
-A PDF scanned as fax, JBIG2 or JPEG 2000 is decoded with WebAssembly for a model that does not read PDFs, so a site that takes attachments also adds `'wasm-unsafe-eval'` to `script-src`. Without it such a page is left out, and the chat says that a page was not sent.
+A PDF scanned as fax, JBIG2 or JPEG 2000 is decoded with WebAssembly for a model that does not read PDFs, so a site that takes attachments also adds `'wasm-unsafe-eval'` to `script-src`. Without it the scanned pages of such a PDF are left out, and the chat says that a page was not sent.
 
 A site that bundles the npm packages, such as a React site, bundles the MCP client too. Zod, the client's schema library, tries `new Function('')`, so under a policy without `'unsafe-eval'`, such as `script-src 'self'`, the browser reports a violation on the first question to an MCP server or before it, and the chat still answers. With Zod 4.4 or later, a script file with this line, loaded before the site's bundle, stops the report. It also turns off the faster parsers of the site's own Zod:
 

@@ -71,13 +71,14 @@ after(() => ['document', 'FileReader', 'pdfDataTest'].forEach((name) => Reflect.
 const stream = (entries: string, content: string) =>
   `<< ${entries} /Length ${content.length} >> stream\n${content}\nendstream`;
 
-// A PDF of one page of 600 by 800 points with `content`, which finds the object 5 as /Image and as /Font.
+// A PDF of one page of 600 by 800 points with `content`, which finds the object 5 as /Image and as /Font, and the
+// object 6 as /Logo.
 function pdf(content: string, ...objects: string[]): File {
   const body = [
     '<< /Type /Catalog /Pages 2 0 R >>',
     '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
     '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R '
-      + '/Resources << /XObject << /Image 5 0 R >> /Font << /Font 5 0 R >> >> >>',
+      + '/Resources << /XObject << /Image 5 0 R /Logo 6 0 R >> /Font << /Font 5 0 R >> >> >>',
     stream('', content),
     ...objects,
   ].map((object, index) => `${index + 1} 0 obj ${object} endobj\n`).join('');
@@ -93,11 +94,12 @@ async function sent(file: File) {
 }
 
 // A white square of 32 pixels with a black one of 16 in its middle, as a fax (CCITT group 4) holds it.
-const faxed = (content: string, kind = '/ColorSpace /DeviceGray') => pdf(content, stream(
+const faxImage = (kind = '/ColorSpace /DeviceGray') => stream(
   `/Type /XObject /Subtype /Image /Width 32 /Height 32 ${kind} /BitsPerComponent 1 `
     + '/Filter [/ASCIIHexDecode /CCITTFaxDecode] /DecodeParms [null << /K -1 /Columns 32 /Rows 32 /BlackIs1 true >>]',
   '26a0d5fffc8b57ffffffffffffffe3fffc004004>',
-));
+);
+const faxed = (content: string, kind?: string) => pdf(content, faxImage(kind));
 const fax = faxed('600 0 0 800 0 0 cm /Image Do');
 
 test('a scan pdf.js has no decoder for counts as unread, where the model received a white page', async () => {
@@ -106,10 +108,22 @@ test('a scan pdf.js has no decoder for counts as unread, where the model receive
   hasDecoders = true;
 });
 
-test('a page keeps its image when only a small part of it could not be decoded', async () => {
+// pdf.js leaves no trace of a mask it could not decode, so once a decoder is missing no scan of the PDF is sent.
+test('a scan counts as unread without the decoder of a small image on it, which may have been a mask', async () => {
   hasDecoders = false;
   const scan = 'q 600 0 0 800 0 0 cm BI /W 1 /H 1 /CS /G /BPC 8 ID ~ EI Q';
-  assert.deepEqual(await sent(faxed(`${scan} 100 0 0 50 20 700 cm /Image Do`)), { text: '', images: 1, unread: 0 });
+  assert.deepEqual(await sent(faxed(`${scan} 100 0 0 50 20 700 cm /Image Do`)), { text: '', images: 0, unread: 1 });
+  hasDecoders = true;
+});
+
+test('a letter with a fax logo goes as its text without the decoder, and no page counts as unread', async () => {
+  hasDecoders = false;
+  const words = 'Dear customer, your order 7 left our store today.';
+  const letter = pdf(
+    `q 60 0 0 30 40 740 cm /Logo Do Q BT /Font 12 Tf 40 700 Td (${words}) Tj ET`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>', faxImage('/ImageMask true'),
+  );
+  assert.deepEqual(await sent(letter), { text: `[Page 1]\n${words}`, images: 0, unread: 0 });
   hasDecoders = true;
 });
 
